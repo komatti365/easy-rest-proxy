@@ -1,0 +1,12 @@
+.env
+.env.*
+!.env.example
+secrets/
+*.db
+*.sqlite3
+erorr
+__pycache__/
+*.pyc
+*.code-workspace
+.venv/
+venv/

@@ -1,3 +1,4 @@
+import hmac
 import json
 import logging
 import os
@@ -6,6 +7,7 @@ import asyncio
 from datetime import datetime
 from typing import Any, Dict, Optional
 from contextlib import asynccontextmanager
+from urllib.parse import quote_plus
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, status, Path
 from fastapi.middleware.cors import CORSMiddleware
@@ -21,37 +23,48 @@ load_dotenv()
 logger = logging.getLogger(__name__)
 logging.basicConfig(level=logging.INFO)
 
-# Configuration
-PROXY_API_KEY = os.getenv("PROXY_API_KEY")
-PROXY_API_KEY_FILE = os.getenv("PROXY_API_KEY_FILE")
-if PROXY_API_KEY_FILE and os.path.exists(PROXY_API_KEY_FILE):
-    with open(PROXY_API_KEY_FILE, "r", encoding="utf-8") as f:
-        PROXY_API_KEY = f.read().strip()
-elif PROXY_API_KEY:
-    PROXY_API_KEY = PROXY_API_KEY.strip()
+def _read_secret_or_env(env_name: str, file_env_name: str, default: Optional[str] = None) -> Optional[str]:
+    file_path = os.getenv(file_env_name)
+    if file_path and os.path.exists(file_path):
+        with open(file_path, "r", encoding="utf-8") as f:
+            val = f.read().strip()
+            if val:
+                return val
+    val = os.getenv(env_name)
+    if val is not None:
+        val = val.strip()
+        if val:
+            return val
+    return default
 
-PROXY_READONLY_API_KEY = os.getenv("PROXY_READONLY_API_KEY")
-PROXY_READONLY_API_KEY_FILE = os.getenv("PROXY_READONLY_API_KEY_FILE")
-if PROXY_READONLY_API_KEY_FILE and os.path.exists(PROXY_READONLY_API_KEY_FILE):
-    with open(PROXY_READONLY_API_KEY_FILE, "r", encoding="utf-8") as f:
-        PROXY_READONLY_API_KEY = f.read().strip()
-elif PROXY_READONLY_API_KEY:
-    PROXY_READONLY_API_KEY = PROXY_READONLY_API_KEY.strip()
+# Configuration
+PROXY_API_KEY = _read_secret_or_env("PROXY_API_KEY", "PROXY_API_KEY_FILE")
+PROXY_READONLY_API_KEY = _read_secret_or_env("PROXY_READONLY_API_KEY", "PROXY_READONLY_API_KEY_FILE")
 
 DATABASE_URL = os.getenv("DATABASE_URL")
-DB_USER = os.getenv("DB_USER", "restdb_user")
-DB_PASSWORD = os.getenv("DB_PASSWORD")
+DB_USER = _read_secret_or_env("DB_USER", "DB_USER_FILE", "restdb_user")
+DB_PASSWORD = _read_secret_or_env("DB_PASSWORD", "DB_PASSWORD_FILE", "")
 DB_HOST = os.getenv("DB_HOST", "localhost")
 DB_PORT = os.getenv("DB_PORT", "3306")
-DB_NAME = os.getenv("DB_NAME", "restdb_proxy")
+DB_NAME = _read_secret_or_env("DB_NAME", "DB_NAME_FILE", "restdb_proxy")
 
 # Build database URL if not provided
 if not DATABASE_URL:
-    DATABASE_URL = f"mysql+aiomysql://{DB_USER}:{DB_PASSWORD}@{DB_HOST}:{DB_PORT}/{DB_NAME}"
+    DATABASE_URL = (
+        f"mysql+aiomysql://{quote_plus(DB_USER or '')}:{quote_plus(DB_PASSWORD or '')}"
+        f"@{DB_HOST}:{DB_PORT}/{quote_plus(DB_NAME or '')}"
+    )
 
 # SQLAlchemy setup
-engine = create_async_engine(DATABASE_URL, echo=False, future=True)
+engine = create_async_engine(DATABASE_URL, echo=False, future=True, pool_pre_ping=True)
 async_session = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+
+# Security limits
+MAX_QUERY_DEPTH = 10
+MAX_PAGE_LIMIT = 1000
+MAX_BULK_INSERT = 500
+MAX_REGEX_LENGTH = 256
+READONLY_AUDIT_COLUMNS = frozenset({"id", "created_at", "updated_at"})
 
 
 # SQLAlchemy 2.0 Base Class
@@ -211,32 +224,37 @@ async def lifespan(app: FastAPI):
 
 
 # FastAPI app
+ENABLE_DOCS = os.getenv("ENABLE_DOCS", "false").lower() == "true"
 app = FastAPI(
     title="restdb.io compatibility proxy (MariaDB backend)",
-    lifespan=lifespan
+    lifespan=lifespan,
+    docs_url="/docs" if ENABLE_DOCS else None,
+    redoc_url="/redoc" if ENABLE_DOCS else None,
+    openapi_url="/openapi.json" if ENABLE_DOCS else None,
 )
 
-# CORS setup with ALLOWED_ORIGINS environment variable support
-ALLOWED_ORIGINS = [origin.strip() for origin in os.getenv("ALLOWED_ORIGINS", "*").split(",") if origin.strip()]
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=ALLOWED_ORIGINS,
-    allow_credentials=False if "*" in ALLOWED_ORIGINS else True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+# CORS setup with ALLOWED_ORIGINS environment variable support (disabled by default)
+ALLOWED_ORIGINS = [origin.strip() for origin in os.getenv("ALLOWED_ORIGINS", "").split(",") if origin.strip()]
+if ALLOWED_ORIGINS:
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=ALLOWED_ORIGINS,
+        allow_credentials=False if "*" in ALLOWED_ORIGINS else True,
+        allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "HEAD"],
+        allow_headers=["Content-Type", "x-apikey", "X-HTTP-Method-Override"],
+    )
 
 
 @app.middleware("http")
 async def http_method_override_middleware(request: Request, call_next):
     """Support X-HTTP-Method-Override header to override HTTP methods."""
     method_override = request.headers.get("x-http-method-override")
-    if method_override:
+    if method_override and request.method == "POST":
         method_override = method_override.upper()
-        if method_override in ("GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "HEAD"):
+        if method_override in ("PUT", "PATCH", "DELETE"):
             request.scope["method"] = method_override
             logger.info(f"Method overridden to {method_override} via X-HTTP-Method-Override")
-            
+
     response = await call_next(request)
     return response
 
@@ -247,87 +265,116 @@ async def get_session() -> AsyncSession:
         yield session
 
 
-# API key check
+# API key check (Fail-Closed + constant-time comparison + header-only)
 async def check_api_key(
     request: Request,
     x_apikey: Optional[str] = Header(None),
-    apikey: Optional[str] = None
 ):
+    if not PROXY_API_KEY and not PROXY_READONLY_API_KEY:
+        logger.error("API authentication is not configured (PROXY_API_KEY is unset). Denying request.")
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="API authentication is not configured",
+        )
+
+    if not x_apikey:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Invalid or missing API key",
+        )
+
     # 1. マスターキー(PROXY_API_KEY)が一致すれば、すべてのメソッドを許可
-    key = x_apikey or apikey
-    if PROXY_API_KEY and key == PROXY_API_KEY:
+    if PROXY_API_KEY and hmac.compare_digest(x_apikey, PROXY_API_KEY):
         return
-        
+
     # 2. 読み取り専用キー(PROXY_READONLY_API_KEY)が一致し、メソッドがGET/HEAD/OPTIONSの場合のみ許可
-    if PROXY_READONLY_API_KEY and key == PROXY_READONLY_API_KEY:
+    if PROXY_READONLY_API_KEY and hmac.compare_digest(x_apikey, PROXY_READONLY_API_KEY):
         if request.method in ("GET", "HEAD", "OPTIONS"):
             return
-        else:
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN, 
-                detail="Write operations are not allowed with a read-only API key"
-            )
-            
-    # 3. どちらのキーも一致しない、もしくはキーが指定されていない場合 (セキュリティ強化)
-    if PROXY_API_KEY or PROXY_READONLY_API_KEY:
         raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN, 
-            detail="Invalid or missing API key"
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Write operations are not allowed with a read-only API key",
         )
+
+    raise HTTPException(
+        status_code=status.HTTP_403_FORBIDDEN,
+        detail="Invalid or missing API key",
+    )
 
 
 # Utility: Parse MongoDB-like query
-def parse_mongodb_query(q_str: str) -> Dict[str, Any]:
-    """Parse MongoDB-like query from JSON string."""
-    try:
-        return json.loads(q_str) if q_str else {}
-    except json.JSONDecodeError as e:
-        logger.error(f"Failed to parse query: {e}")
+def parse_mongodb_query(q_str: Optional[str]) -> Dict[str, Any]:
+    """Parse MongoDB-like query from JSON string. Raises 400 on malformed JSON."""
+    if not q_str:
         return {}
+    try:
+        parsed = json.loads(q_str)
+    except json.JSONDecodeError as e:
+        logger.warning(f"Failed to parse query: {e}")
+        raise HTTPException(status_code=400, detail="Invalid JSON in query parameter 'q'")
+    if not isinstance(parsed, dict):
+        raise HTTPException(status_code=400, detail="Query parameter 'q' must be a JSON object")
+    return parsed
 
 
 # Utility: Parse header options (h parameter)
-def parse_header_options(h_str: str) -> Dict[str, Any]:
+def parse_header_options(h_str: Optional[str]) -> Dict[str, Any]:
     """Parse header options: {$orderby, $fields, $max, $skip}"""
-    try:
-        return json.loads(h_str) if h_str else {}
-    except json.JSONDecodeError as e:
-        logger.error(f"Failed to parse header options: {e}")
+    if not h_str:
         return {}
+    try:
+        parsed = json.loads(h_str)
+    except json.JSONDecodeError as e:
+        logger.warning(f"Failed to parse header options: {e}")
+        raise HTTPException(status_code=400, detail="Invalid JSON in parameter 'h'")
+    if not isinstance(parsed, dict):
+        raise HTTPException(status_code=400, detail="Parameter 'h' must be a JSON object")
+    return parsed
+
+
+def _get_valid_column(model, field_name: str):
+    """Return SQLAlchemy column attribute only if it is a real table column."""
+    mapped_field_name = "id" if field_name == "_id" else field_name
+    if mapped_field_name not in model.__table__.columns:
+        return None
+    return getattr(model, mapped_field_name, None)
 
 
 # Utility: Build ORM filter from MongoDB query
-def build_filter(query: Dict[str, Any], model) -> Any:
-    """Convert MongoDB-like query to SQLAlchemy filter."""
+def build_filter(query: Dict[str, Any], model, depth: int = 0) -> Any:
+    """Convert MongoDB-like query to SQLAlchemy filter with depth and column validation."""
+    if depth > MAX_QUERY_DEPTH:
+        raise HTTPException(status_code=400, detail="Query nesting depth limit exceeded")
+    if not isinstance(query, dict):
+        raise HTTPException(status_code=400, detail="Invalid query structure")
+
     filters = []
     for field_name, condition in query.items():
         # Handle logical operators
         if field_name == "$or" and isinstance(condition, list):
             or_filters = []
             for sub_query in condition:
-                sub_filter = build_filter(sub_query, model)
+                sub_filter = build_filter(sub_query, model, depth + 1)
                 if sub_filter is not None:
                     or_filters.append(sub_filter)
             if or_filters:
                 filters.append(or_(*or_filters))
             continue
-            
+
         if field_name == "$and" and isinstance(condition, list):
             and_filters = []
             for sub_query in condition:
-                sub_filter = build_filter(sub_query, model)
+                sub_filter = build_filter(sub_query, model, depth + 1)
                 if sub_filter is not None:
                     and_filters.append(sub_filter)
             if and_filters:
                 filters.append(and_(*and_filters))
             continue
 
-        # Map _id to id (restdb.io compatibility)
-        mapped_field_name = "id" if field_name == "_id" else field_name
-        field = getattr(model, mapped_field_name, None)
+        field = _get_valid_column(model, field_name)
         if field is None:
             continue
-        
+
         if isinstance(condition, dict):
             # MongoDB operators
             if "$eq" in condition:
@@ -340,19 +387,21 @@ def build_filter(query: Dict[str, Any], model) -> Any:
                 filters.append(field >= condition["$gte"])
             if "$lte" in condition:
                 filters.append(field <= condition["$lte"])
-            if "$in" in condition:
+            if "$in" in condition and isinstance(condition["$in"], list):
                 filters.append(field.in_(condition["$in"]))
-            if "$nin" in condition:
+            if "$nin" in condition and isinstance(condition["$nin"], list):
                 filters.append(~field.in_(condition["$nin"]))
             if "$ne" in condition:
                 filters.append(field != condition["$ne"])
             if "$regex" in condition:
-                # MariaDB's regular expression search via SQLAlchemy regexp_match
-                filters.append(field.regexp_match(condition["$regex"]))
+                regex_val = condition["$regex"]
+                if not isinstance(regex_val, str) or len(regex_val) > MAX_REGEX_LENGTH:
+                    raise HTTPException(status_code=400, detail="Invalid or overly long $regex pattern")
+                filters.append(field.regexp_match(regex_val))
         else:
             # Direct equality
             filters.append(field == condition)
-    
+
     return and_(*filters) if filters else None
 
 
@@ -469,23 +518,31 @@ async def get_collection(
         
         # Apply ordering (from $orderby in options)
         orderby = options_obj.get("$orderby", {})
-        for field_name, direction in orderby.items():
-            # Map _id to id (restdb.io compatibility)
-            mapped_field_name = "id" if field_name == "_id" else field_name
-            field = getattr(model, mapped_field_name, None)
-            if field:
-                if direction == -1:
-                    stmt = stmt.order_by(field.desc())
-                else:
-                    stmt = stmt.order_by(field.asc())
-        
-        # Apply paging
-        skip_val = options_obj.get("$skip", 0)
-        limit_val = options_obj.get("$max", 1000) # Default to 1000 records
+        if isinstance(orderby, dict):
+            for field_name, direction in orderby.items():
+                field = _get_valid_column(model, field_name)
+                if field is not None:
+                    if direction == -1:
+                        stmt = stmt.order_by(field.desc())
+                    else:
+                        stmt = stmt.order_by(field.asc())
+
+        # Apply paging (enforce safe bounds; avoid shadowing built-in max() with query param 'max')
+        try:
+            raw_skip = int(options_obj.get("$skip", 0) or 0)
+            skip_val = raw_skip if raw_skip >= 0 else 0
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=400, detail="Invalid $skip value")
+        try:
+            raw_limit = options_obj.get("$max", MAX_PAGE_LIMIT)
+            limit_val = int(raw_limit) if raw_limit is not None else MAX_PAGE_LIMIT
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=400, detail="Invalid $max value")
+        if limit_val <= 0 or limit_val > MAX_PAGE_LIMIT:
+            limit_val = MAX_PAGE_LIMIT
         if skip_val:
             stmt = stmt.offset(skip_val)
-        if limit_val and limit_val > 0:
-            stmt = stmt.limit(limit_val)
+        stmt = stmt.limit(limit_val)
         
         result = await session.execute(stmt)
         rows = result.scalars().all()
@@ -535,7 +592,7 @@ async def get_collection(
         raise
     except Exception as e:
         logger.error(f"Error in GET /rest/{collection}: {e}\n{traceback.format_exc()}")
-        raise HTTPException(status_code=500, detail=f"Database error: {str(e)}")
+        raise HTTPException(status_code=500, detail="Internal database error")
 
 
 @app.get("/rest/{collection}/{item_id}")
@@ -585,7 +642,7 @@ async def get_collection_item(
         raise
     except Exception as e:
         logger.error(f"Error in GET /rest/{collection}/{item_id}: {e}\n{traceback.format_exc()}")
-        raise HTTPException(status_code=500, detail=f"Database error: {str(e)}")
+        raise HTTPException(status_code=500, detail="Internal database error")
 
 
 @app.post("/rest/{collection}", status_code=201)
@@ -604,25 +661,29 @@ async def post_collection(
         
         body = await request.json()
         if isinstance(body, list):
+            if len(body) > MAX_BULK_INSERT:
+                raise HTTPException(status_code=400, detail=f"Bulk insert limit exceeded (max {MAX_BULK_INSERT})")
             items = body
-        else:
+        elif isinstance(body, dict):
             items = [body]
-        
+        else:
+            raise HTTPException(status_code=400, detail="Request body must be a JSON object or array of objects")
+
         db_items = []
         for item in items:
-            # Filter only valid columns
+            if not isinstance(item, dict):
+                raise HTTPException(status_code=400, detail="Each item must be a JSON object")
+            # Filter only valid writable columns
             kwargs = {}
             for col in model.__table__.columns:
-                if col.name != "id" and col.name in item:
+                if col.name not in READONLY_AUDIT_COLUMNS and col.name in item:
                     val = item[col.name]
                     if isinstance(col.type, DateTime) and isinstance(val, str):
                         try:
-                            # Python 3.11以降なら Z や +00:00 を解釈可能
                             dt = datetime.fromisoformat(val.replace('Z', '+00:00'))
                             val = dt.replace(tzinfo=None)
                         except ValueError:
-                            # パースに失敗した場合はそのままにする（あるいはエラーを返す処理にする）
-                            pass
+                            raise HTTPException(status_code=400, detail=f"Invalid datetime format for '{col.name}'")
                     kwargs[col.name] = val
             db_item = model(**kwargs)
             session.add(db_item)
@@ -660,13 +721,13 @@ async def post_collection(
     except IntegrityError as e:
         logger.warning(f"Integrity error in POST /rest/{collection}: {e}")
         await session.rollback()
-        raise HTTPException(status_code=400, detail=f"Database integrity error (e.g., missing required field or duplicate): {e.orig}")
+        raise HTTPException(status_code=400, detail="Database integrity error (missing required field or duplicate)")
     except HTTPException:
         raise
     except Exception as e:
         logger.error(f"Error in POST /rest/{collection}: {e}\n{traceback.format_exc()}")
         await session.rollback()
-        raise HTTPException(status_code=500, detail=f"Database error: {str(e)}")
+        raise HTTPException(status_code=500, detail="Internal database error")
 
 
 @app.put("/rest/{collection}/{item_id}")
@@ -688,18 +749,27 @@ async def put_collection_item(
             raise HTTPException(status_code=400, detail=f"Invalid item ID: {item_id}. ID must be an integer.")
         
         body = await request.json()
-        
+        if not isinstance(body, dict):
+            raise HTTPException(status_code=400, detail="Request body must be a JSON object")
+
         stmt = select(model).where(model.id == int(item_id))
         result = await session.execute(stmt)
         db_item = result.scalars().first()
-        
+
         if not db_item:
             raise HTTPException(status_code=404, detail=f"Document not found: {item_id}")
-        
-        # Update all fields
+
+        # Update writable fields
         for col in model.__table__.columns:
-            if col.name != "id" and col.name in body:
-                setattr(db_item, col.name, body[col.name])
+            if col.name not in READONLY_AUDIT_COLUMNS and col.name in body:
+                val = body[col.name]
+                if isinstance(col.type, DateTime) and isinstance(val, str):
+                    try:
+                        dt = datetime.fromisoformat(val.replace('Z', '+00:00'))
+                        val = dt.replace(tzinfo=None)
+                    except ValueError:
+                        raise HTTPException(status_code=400, detail=f"Invalid datetime format for '{col.name}'")
+                setattr(db_item, col.name, val)
         
         await session.commit()
         await session.refresh(db_item)
@@ -724,13 +794,13 @@ async def put_collection_item(
     except IntegrityError as e:
         logger.warning(f"Integrity error in PUT /rest/{collection}/{item_id}: {e}")
         await session.rollback()
-        raise HTTPException(status_code=400, detail=f"Database integrity error: {e.orig}")
+        raise HTTPException(status_code=400, detail="Database integrity error")
     except HTTPException:
         raise
     except Exception as e:
         logger.error(f"Error in PUT /rest/{collection}/{item_id}: {e}\n{traceback.format_exc()}")
         await session.rollback()
-        raise HTTPException(status_code=500, detail=f"Database error: {str(e)}")
+        raise HTTPException(status_code=500, detail="Internal database error")
 
 
 @app.patch("/rest/{collection}/{item_id}")
@@ -752,18 +822,27 @@ async def patch_collection_item(
             raise HTTPException(status_code=400, detail=f"Invalid item ID: {item_id}. ID must be an integer.")
         
         body = await request.json()
-        
+        if not isinstance(body, dict):
+            raise HTTPException(status_code=400, detail="Request body must be a JSON object")
+
         stmt = select(model).where(model.id == int(item_id))
         result = await session.execute(stmt)
         db_item = result.scalars().first()
-        
+
         if not db_item:
             raise HTTPException(status_code=404, detail=f"Document not found: {item_id}")
-        
-        # Update only provided fields
-        columns = db_item.__table__.columns.keys()
+
+        # Update only provided writable fields
+        col_map = {col.name: col for col in db_item.__table__.columns}
         for key, value in body.items():
-            if key in columns and key != "id":
+            if key in col_map and key not in READONLY_AUDIT_COLUMNS:
+                col = col_map[key]
+                if isinstance(col.type, DateTime) and isinstance(value, str):
+                    try:
+                        dt = datetime.fromisoformat(value.replace('Z', '+00:00'))
+                        value = dt.replace(tzinfo=None)
+                    except ValueError:
+                        raise HTTPException(status_code=400, detail=f"Invalid datetime format for '{key}'")
                 setattr(db_item, key, value)
         
         await session.commit()
@@ -789,13 +868,13 @@ async def patch_collection_item(
     except IntegrityError as e:
         logger.warning(f"Integrity error in PATCH /rest/{collection}/{item_id}: {e}")
         await session.rollback()
-        raise HTTPException(status_code=400, detail=f"Database integrity error: {e.orig}")
+        raise HTTPException(status_code=400, detail="Database integrity error")
     except HTTPException:
         raise
     except Exception as e:
         logger.error(f"Error in PATCH /rest/{collection}/{item_id}: {e}\n{traceback.format_exc()}")
         await session.rollback()
-        raise HTTPException(status_code=500, detail=f"Database error: {str(e)}")
+        raise HTTPException(status_code=500, detail="Internal database error")
 
 
 @app.delete("/rest/{collection}/*")
@@ -873,7 +952,7 @@ async def delete_collection_bulk(
     except Exception as e:
         logger.error(f"Error in DELETE /rest/{collection}/*: {e}\n{traceback.format_exc()}")
         await session.rollback()
-        raise HTTPException(status_code=500, detail=f"Database error: {str(e)}")
+        raise HTTPException(status_code=500, detail="Internal database error")
 
 
 @app.delete("/rest/{collection}/{item_id}")
@@ -907,7 +986,7 @@ async def delete_collection_item(
     except Exception as e:
         logger.error(f"Error in DELETE /rest/{collection}/{item_id}: {e}\n{traceback.format_exc()}")
         await session.rollback()
-        raise HTTPException(status_code=500, detail=f"Database error: {str(e)}")
+        raise HTTPException(status_code=500, detail="Internal database error")
 
 
 # Meta Data API
@@ -916,18 +995,27 @@ async def get_meta(_: Any = Depends(check_api_key)):
     """GET /rest/_meta - Get database metadata."""
     try:
         return {
-            "collections": ["queue", "requests", "quote", "config", "nowplaying", "video_info_cache"],
+            "collections": [
+                "queue",
+                "requests",
+                "quote",
+                "config",
+                "nowplaying",
+                "video_info_cache",
+                "pickup_queue",
+                "backup_queue",
+            ],
             "version": "1.0",
             "backend": "MariaDB",
         }
     except Exception as e:
         logger.error(f"Error in GET /rest/_meta: {e}\n{traceback.format_exc()}")
-        raise HTTPException(status_code=500, detail=f"Error: {str(e)}")
+        raise HTTPException(status_code=500, detail="Internal server error")
 
 
 @app.get("/rest/{collection}/_meta")
 async def get_collection_meta(
-    collection: str,
+    collection: str = Path(..., pattern="^[a-zA-Z0-9_-]+$"),
     _: Any = Depends(check_api_key),
     session: AsyncSession = Depends(get_session),
 ):
@@ -961,7 +1049,7 @@ async def get_collection_meta(
         raise
     except Exception as e:
         logger.error(f"Error in GET /rest/{collection}/_meta: {e}\n{traceback.format_exc()}")
-        raise HTTPException(status_code=500, detail=f"Error: {str(e)}")
+        raise HTTPException(status_code=500, detail="Internal server error")
 
 
 
