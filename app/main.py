@@ -12,7 +12,7 @@ from urllib.parse import quote_plus
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, status, Path
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
-from sqlalchemy import String, DateTime, select, delete as sql_delete, func, and_, or_, text, inspect
+from sqlalchemy import String, Text, DateTime, select, delete as sql_delete, func, and_, or_, text, inspect
 from sqlalchemy.ext.asyncio import create_async_engine, AsyncSession, async_sessionmaker
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 from sqlalchemy.exc import IntegrityError
@@ -157,6 +157,27 @@ class BackupQueue(Base):
     title: Mapped[Optional[str]] = mapped_column(String(1024), nullable=True)
     thumbnailUrl: Mapped[Optional[str]] = mapped_column(String(1024), nullable=True)
     created_at: Mapped[datetime] = mapped_column(default=func.now(), nullable=False)
+
+
+class BotNotification(Base):
+    __tablename__ = "bot_notifications"
+
+    id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
+    eventType: Mapped[str] = mapped_column(String(64), nullable=False)
+    message: Mapped[str] = mapped_column(Text, nullable=False)
+    payload: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(default=func.now(), nullable=False)
+
+
+class DiscordGuildSetting(Base):
+    __tablename__ = "discord_guild_settings"
+
+    id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
+    guildId: Mapped[str] = mapped_column(String(64), nullable=False, unique=True)
+    extraRequestChannels: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    logRoutes: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(default=func.now(), nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(default=func.now(), onupdate=func.now(), nullable=False)
 
 
 # Pydantic models
@@ -432,6 +453,31 @@ def get_model_by_collection(collection: str):
         if getattr(cls, "__tablename__", None) == collection:
             return cls
     return None
+
+
+@app.get("/rest/_meta")
+async def get_meta(_: Any = Depends(check_api_key)):
+    """GET /rest/_meta - Get database metadata."""
+    try:
+        return {
+            "collections": [
+                "queue",
+                "requests",
+                "quote",
+                "config",
+                "nowplaying",
+                "video_info_cache",
+                "pickup_queue",
+                "backup_queue",
+                "bot_notifications",
+                "discord_guild_settings",
+            ],
+            "version": "1.0",
+            "backend": "MariaDB",
+        }
+    except Exception as e:
+        logger.error(f"Error in GET /rest/_meta: {e}\n{traceback.format_exc()}")
+        raise HTTPException(status_code=500, detail="Internal server error")
 
 
 @app.get("/rest/{collection}")
@@ -987,30 +1033,6 @@ async def delete_collection_item(
         logger.error(f"Error in DELETE /rest/{collection}/{item_id}: {e}\n{traceback.format_exc()}")
         await session.rollback()
         raise HTTPException(status_code=500, detail="Internal database error")
-
-
-# Meta Data API
-@app.get("/rest/_meta")
-async def get_meta(_: Any = Depends(check_api_key)):
-    """GET /rest/_meta - Get database metadata."""
-    try:
-        return {
-            "collections": [
-                "queue",
-                "requests",
-                "quote",
-                "config",
-                "nowplaying",
-                "video_info_cache",
-                "pickup_queue",
-                "backup_queue",
-            ],
-            "version": "1.0",
-            "backend": "MariaDB",
-        }
-    except Exception as e:
-        logger.error(f"Error in GET /rest/_meta: {e}\n{traceback.format_exc()}")
-        raise HTTPException(status_code=500, detail="Internal server error")
 
 
 @app.get("/rest/{collection}/_meta")
